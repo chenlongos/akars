@@ -1,0 +1,36 @@
+#!/bin/ash
+# Boot entry for /usr/bin/chenlongos-init (/usr/bin/starry-run-case-tests).
+# Pure ASCII + minimal POSIX ash so busybox never trips on syntax or /dev/console.
+#
+# Modes:
+#   Default (race / safe): ZERO writes to SD card (AKARS_FILE_LOG=off, stdout/stderr -> /dev/null).
+#                          Immune to hard power-off ext4 corruption and saves ~1s/run.
+#   Debug mode:            Enabled when /root/DEBUG_LOG (or /root/akars.debug) exists,
+#                          or AKARS_DEBUG=1 is set in the environment.
+#                          Writes /root/last_run.log + /run/akars.log + delayed /bin/sync.
+
+AKARS_HOME="${AKARS_HOME:-/root}"
+AKARS_MODEL="${AKARS_MODEL:-yolov8n_tennis_v4.cvimodel}"
+AKARS_MOTOR="${AKARS_MOTOR:-/dev/ttyS1}"
+AKARS_ARM="${AKARS_ARM:-/dev/ttyS2}"
+AKARS_CONFIG="${AKARS_CONFIG:-/root/akars.toml}"
+
+[ -x "$AKARS_HOME/akars" ] || exit 0
+cd "$AKARS_HOME" || exit 1
+
+if [ "${AKARS_DEBUG:-0}" = "1" ] || [ -f "$AKARS_HOME/DEBUG_LOG" ] || [ -f "$AKARS_HOME/akars.debug" ]; then
+    # Debug mode: write blackbox + stderr logs to SD card with delayed sync.
+    export AKARS_BUCKET_LOG=1
+    export AKARS_FILE_LOG="$AKARS_HOME/last_run.log"
+    [ -d /run ] || mkdir -p /run
+    echo "=== chenlongos-init debug boot ===" > /run/akars.log
+    "$AKARS_HOME/akars" "$AKARS_MODEL" --motor "$AKARS_MOTOR" --arm "$AKARS_ARM" --config "$AKARS_CONFIG" </dev/null >>/run/akars.log 2>&1 &
+    echo $! > /run/akars.pid
+    (sleep 8; /bin/sync; sleep 10; /bin/sync) >/dev/null 2>&1 &
+else
+    # Default race / safe mode: strictly zero writes to SD card.
+    unset AKARS_BUCKET_LOG
+    export AKARS_FILE_LOG=off
+    "$AKARS_HOME/akars" "$AKARS_MODEL" --motor "$AKARS_MOTOR" --arm "$AKARS_ARM" --config "$AKARS_CONFIG" </dev/null >/dev/null 2>&1 &
+fi
+exit 0

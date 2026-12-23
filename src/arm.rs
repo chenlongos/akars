@@ -37,6 +37,8 @@ pub(crate) const GRAB_CLOSE_TOLERANCE_DEG: f32 = 15.0;
 const CLAW_SERVO_ID: i32 = 2;
 // 读回位置的应答超时(ms)。ZP10S 的 PRAD 是同步应答,正常 <50ms。
 const READ_POSITION_TIMEOUT_MS: u64 = 200;
+// 只读探测舵机端电压指令(#000PRV!)的短超时(ms)，仅在抓球前探一次，避免拖慢抬臂→找桶衔接。
+const PROBE_VOLTAGE_TIMEOUT_MS: u64 = 35;
 
 /// 抓取一格之后的判定。
 ///
@@ -73,9 +75,8 @@ impl Arm {
     }
 
     pub fn set_angle(&mut self, servo_id: i32, angle: f32, time_ms: i32) {
-        let clamped = angle.clamp(0.0, config::get().arm.angle_max);
-        let pulse = angle_to_pulse(clamped);
-        self.send_command(&format!("#{servo_id:03}P{pulse:04}T{time_ms}!"));
+        let cmd = format_move_cmd(servo_id, angle, time_ms);
+        self.send_command(&cmd);
     }
 
     pub fn release_torque(&mut self, servo_id: i32) {
@@ -89,25 +90,126 @@ impl Arm {
     /// 跑完整条抓取序列,并返回夹爪闭合后的判定(见 [`GrabVerdict`])。
     pub fn grab(&mut self) -> GrabVerdict {
         let a = config::get().arm;
+        crate::robot::blackbox_log(&format!(
+            "[arm] grab_begin s0={:.0} s1={:.0} open={:.0} close={:.0} t={}ms",
+            a.servo0_grab, a.servo1_grab, a.id2_angle_open, a.id2_angle_close, a.grab_move_time_ms
+        ));
         self.set_angle(0, a.servo0_grab, a.grab_move_time_ms);
         self.set_angle(1, a.servo1_grab, a.grab_move_time_ms);
         self.set_angle(2, a.id2_angle_open, a.grab_move_time_ms);
         sleep_ms(a.grab_settle_pre_close_ms);
 
+        let mid = self.read_all_pulses();
+        crate::robot::blackbox_log(&format!(
+            "[arm] pre_close p0={:?} p1={:?} p2={:?}",
+            mid.0, mid.1, mid.2
+        ));
+
         self.set_angle(2, a.id2_angle_close, a.grab_move_time_ms);
         sleep_ms(a.grab_settle_close_ms);
 
+        let closed = self.read_all_pulses();
+        crate::robot::blackbox_log(&format!(
+            "[arm] post_close p0={:?} p1={:?} p2={:?}",
+            closed.0, closed.1, closed.2
+        ));
+
         self.set_angle(0, a.servo0_lift, a.grab_move_time_ms);
         self.set_angle(1, a.servo1_lift, a.grab_move_time_ms);
+        // 抬臂同时保持闭爪力矩（与原厂 11 月 10 日二进制一致），防抬臂途中球松脱。
+        self.set_angle(2, a.id2_angle_close, a.grab_move_time_ms);
         sleep_ms(a.grab_settle_lift_ms);
 
         // 判定放在抬臂之后:夹爪闭合那一刻夹住不等于抬起来还在 —— 球在抬臂
         // 过程中滑落/被抖掉时,爪口会继续被夹到闭合角。闭合指令一直生效,
         // 掉球后舵机就会把爪彻底闭合,所以抬完再读才是"最终"的夹持状态。
-        self.claw_verdict()
+        let post = self.read_all_pulses();
+        crate::robot::blackbox_log(&format!(
+            "[arm] post_lift p0={:?} p1={:?} p2={:?}",
+            post.0, post.1, post.2
+        ));
+        let verdict = claw_verdict_from_pulse(post.2, &a);
+        match verdict {
+            GrabVerdict::Held { pulse } => eprintln!(
+                "[arm] claw blocked at {:.0}° (pulse {pulse}, close target {:.0}°) -> ball held",
+                pulse_to_angle(pulse, &a),
+                a.id2_angle_close
+            ),
+            GrabVerdict::Missed { pulse } => eprintln!(
+                "[arm] claw closed to {:.0}° (pulse {pulse}, close target {:.0}°) -> empty",
+                pulse_to_angle(pulse, &a),
+                a.id2_angle_close
+            ),
+            GrabVerdict::Unknown => {
+                eprintln!("[arm] claw position unreadable -> assuming a ball is held")
+            }
+        }
+        verdict
+    }
+
+    /// 读回全部三个舵机（0/1/2）当前脉宽，用于黑匣子定位舵机供电/动作异常。
+    pub fn read_all_pulses(&mut self) -> (Option<i32>, Option<i32>, Option<i32>) {
+        (
+            self.read_pulse(0),
+            self.read_pulse(1),
+            self.read_pulse(2),
+        )
+    }
+
+    /// 只读试探三个舵机的电压查询指令（`#000PRV!` / `#001PRV!` / `#002PRV!`），
+    /// 若固件不支持则返回 `None` 并清理接收缓存，绝不干扰后续 `PRAD` 读位置。
+    pub fn probe_voltages(&mut self) -> (Option<String>, Option<String>, Option<String>) {
+        (
+            self.probe_voltage(0),
+            self.probe_voltage(1),
+            self.probe_voltage(2),
+        )
+    }
+
+    fn probe_voltage(&mut self, servo_id: i32) -> Option<String> {
+        let port = self.port.as_mut()?;
+        port.flush();
+        let command = format!("#{servo_id:03}PRV!");
+        if let Err(err) = port.write_all_drain(command.as_bytes()) {
+            crate::robot::blackbox_log(&format!("[arm] prv_tx ERR cmd={command} err={err}"));
+            return None;
+        }
+        let deadline = Instant::now() + Duration::from_millis(PROBE_VOLTAGE_TIMEOUT_MS);
+        let mut reply = String::new();
+        while reply.len() < 31 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match port.read_byte(remaining) {
+                Ok(Some(byte)) => {
+                    if byte.is_ascii_graphic() || byte == b' ' {
+                        reply.push(byte as char);
+                    }
+                    if byte == b'!' || byte == b'\n' {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    crate::robot::blackbox_log(&format!(
+                        "[arm] prv_rx ERR cmd={command} err={err}"
+                    ));
+                    break;
+                }
+            }
+        }
+        port.flush();
+        let trimmed = reply.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
     }
 
     /// 读回夹爪闭合角度并判定是否夹到球。读不到位置时退化到 `Unknown`。
+    #[allow(dead_code)]
     fn claw_verdict(&mut self) -> GrabVerdict {
         let a = config::get().arm;
         let verdict = claw_verdict_from_pulse(self.read_pulse(CLAW_SERVO_ID), &a);
@@ -189,6 +291,21 @@ impl Arm {
         self.set_angle(2, a.id2_angle_open, a.grab_move_time_ms);
     }
 
+    /// 开机归位专用：下发与 [`Self::grab_pos`] 完全相同的 3 条舵机指令，但跳过逐条 `tx ok` 的全盘
+    /// `sys_sync()`（UART 写失败仍立即同步落盘），由主线程紧随其后的 `arm_ready` 一次性落盘，
+    /// 消除开机阶段 3 次冗余 `sys_sync()`（节省约 0.6~1.0s 启动耗时）。
+    pub fn grab_pos_boot(&mut self) {
+        let a = config::get().arm;
+        for (servo_id, angle) in [
+            (0, a.servo0_ready),
+            (1, a.servo1_ready),
+            (2, a.id2_angle_open),
+        ] {
+            let cmd = format_move_cmd(servo_id, angle, a.grab_move_time_ms);
+            self.send_command_with_log(&cmd, false);
+        }
+    }
+
     pub fn show(&mut self) {
         let a = config::get().arm;
         self.set_angle(0, a.servo0_lift, a.grab_move_time_ms);
@@ -197,13 +314,34 @@ impl Arm {
     }
 
     fn send_command(&mut self, command: &str) {
+        self.send_command_with_log(command, true);
+    }
+
+    fn send_command_with_log(&mut self, command: &str, log_ok: bool) {
         let Some(port) = &mut self.port else {
             return; // mock/test:无硬件,静默丢弃舵机指令
         };
-        if let Err(err) = port.write_all_drain(command.as_bytes()) {
-            eprintln!("[arm] write failed: {err}");
+        match port.write_all_drain(command.as_bytes()) {
+            Ok(()) => {
+                if log_ok {
+                    crate::robot::blackbox_log(&format!("[arm] tx ok cmd={command}"));
+                }
+            }
+            Err(err) => {
+                eprintln!("[arm] write failed ({command}): {err}");
+                crate::robot::blackbox_log(&format!("[arm] tx ERR cmd={command} err={err}"));
+            }
         }
     }
+}
+
+/// 构造与原厂 `aka-capp` (`zp10s.cpp`: `#%03dP%04dT%04d!`) 完全一致的 4 位补零脉宽/时间指令。
+fn format_move_cmd(servo_id: i32, angle: f32, time_ms: i32) -> String {
+    let a = config::get().arm;
+    let clamped = angle.clamp(0.0, a.angle_max);
+    let pulse = angle_to_pulse(clamped);
+    let clamped_time = time_ms.clamp(0, 9999);
+    format!("#{servo_id:03}P{pulse:04}T{clamped_time:04}!")
 }
 
 /// 解析位置回包,形如 `#002P1500!` → 1500。
@@ -257,9 +395,21 @@ fn sleep_ms(ms: u64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        angle_to_pulse, claw_verdict_from_pulse, parse_position_reply, pulse_to_angle, GrabVerdict,
+        angle_to_pulse, claw_verdict_from_pulse, format_move_cmd, parse_position_reply,
+        pulse_to_angle, GrabVerdict,
     };
     use crate::config;
+
+    #[test]
+    fn formats_four_digit_zero_padded_move_command() {
+        let mut cfg = config::Config::default();
+        cfg.arm.angle_max = 270.0;
+        config::init(cfg);
+        assert_eq!(format_move_cmd(0, 150.0, 1000), "#000P1611T1000!");
+        assert_eq!(format_move_cmd(1, 20.0, 650), "#001P0648T0650!");
+        assert_eq!(format_move_cmd(2, 40.0, 0), "#002P0796T0000!");
+        assert_eq!(format_move_cmd(0, 230.0, 10000), "#000P2204T9999!");
+    }
 
     #[test]
     fn converts_angles_to_pulses() {
